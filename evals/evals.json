@@ -1,0 +1,51 @@
+{
+  "skill": "yaskawa-motoplus",
+  "description": "Prompts to check that the skill triggers and that the answers follow its rules. Run each with and without the skill and compare.",
+  "evals": [
+    {
+      "id": "new-app-skeleton",
+      "prompt": "Create a MotoPlus app for a YRC1000micro that moves the robot 20 mm in X while my JOB waits, then stops.",
+      "expected": [
+        "Uses mpUsrRoot that creates tasks and ends with mpExitUsrRoot",
+        "Corrector task at MP_PRI_IP_CLK_TAKE with mpClkAnnounce(MP_INTERPOLATION_CLK)",
+        "Uses mpExRcsIncrementMove and explains that the JOB must be on a WAIT",
+        "Clamps the per-cycle step and does not assume a 4 ms cycle",
+        "Checks mpCreateTask return values; user watchdog created in a NORMAL task and cleared in the cycle task",
+        "Provides a matching JBI with a unique Cnnnnn per motion step"
+      ]
+    },
+    {
+      "id": "alarm-1020-after-change",
+      "prompt": "My MotoPlus app loaded fine yesterday. I added 64-bit timestamps (long long) and now the controller shows alarm 1020 and $B051 is not 0. Why?",
+      "expected": [
+        "Identifies an unresolved symbol (e.g. __divdi3 from 64-bit division) as the cause",
+        "Recommends nmpentium -u / scripts/check_out_symbols.py with a baseline",
+        "Suggests 32-bit or split arithmetic instead of long long division"
+      ]
+    },
+    {
+      "id": "skillsnd-4475",
+      "prompt": "SKILLSND \"TRACK_ON\" in my job raises alarm 4475. Another vendor's MotoPlus module is also installed. What can I do?",
+      "expected": [
+        "Explains the sensor-channel / task-slot conflict with another MotoPlus app",
+        "Mentions checking mpCreateTask and mpReceiveSkillCommand return codes",
+        "Offers the D-variable start/stop + mpExRcsIncrementMove alternative that needs no SKILLSND"
+      ]
+    },
+    {
+      "id": "jbi-3190",
+      "prompt": "Loading my JBI file gives 'Error in job data record' 3190 [4]. Here is the file: MOVJ C00000 at the start and MOVJ C00000 again at the end to go home.",
+      "expected": [
+        "Identifies the reused C00000 as the cause and proposes C00001 with NPOS updated",
+        "Mentions CRLF and running scripts/lint_jbi.py"
+      ]
+    },
+    {
+      "id": "negative-trigger",
+      "prompt": "Write a Python script that reads a CSV of robot poses and plots them.",
+      "expected": [
+        "The skill should NOT be loaded (no MotoPlus context)"
+      ]
+    }
+  ]
+}
