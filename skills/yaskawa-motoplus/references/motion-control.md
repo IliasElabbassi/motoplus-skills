@@ -5,6 +5,8 @@
 - `MP_POS_TAG` fields
 - Increment move (`mpExRcsIncrementMove`): the default
 - Path correction (`mpMeiPutCorrPath`)
+- Refused steps: undo them, but keep the speed
+- Absolute moves, accumulated correction, and using both APIs
 - Buffered targets (`mpMot*`)
 - One-shot moves (`mpMOVL`, `mpMOVJ`, `mpIMOV`)
 - A bounded control law that works
@@ -43,8 +45,16 @@ On a robot mounted on a track, BF and RF differ, so match the frame that the cal
 
 `int mpExRcsIncrementMove(MP_EXPOS_DATA *src_p);`, called from the IP-clock task, once per cycle.
 
-- It moves the robot **from where it is** by the increment you give, and works **only while the JOB executes a `WAIT`**.
-  It needs no SKILLSND, so it is the most portable choice.
+- It moves the robot **from where it is** by the increment you give, like a jog, and works **only while the JOB of the
+  target control group executes a `WAIT`**. It needs no SKILLSND, so it is the most portable choice.
+- **Which `WAIT` counts:** any `WAIT` of the JOB that owns the robot, including a `WAIT` inside a JOB it `CALL`ed
+  (observed on a YRC1000micro: the robot kept following during a vendor JOB's `WAIT B099=0`). A `WAIT` in a concurrent
+  JOB that has no control group is not a `WAIT` of the robot's JOB, so don't rely on it.
+- Everything else refuses the step: `MOVL`, `TIMER`, and the instant instructions (`SET`, `CALL`, `JUMP`, `DOUT`)
+  between two `WAIT`s. See "Refused steps" below.
+- HOLD, emergency stop or a mode change stops the correction with the JOB; it resumes when the JOB restarts.
+- The older `mpMeiIncrementMove(sl_id, …)` does the same but **needs a SKILLSND first** as well as the `WAIT`. Prefer the
+  `mpExRcs` version.
 - It returns `0` OK, or a negative error: `E_EXRCS_IMOV_UNREADY (-1)` no WAIT in progress, `E_EXRCS_NOT_UNDER_START (-2)` JOB not
   started, `-3` bad control group, `-4/-5/-6/-7` bad axis mask / tool / dtype / user frame, `-8` jog in progress, `-9` a move
   instruction is busy, `-13` the group is used by another source.
@@ -74,14 +84,62 @@ JOB side: the robot reaches the start pose, the JOB signals "start" (D var or SK
 `int mpMeiPutCorrPath(int sl_id, MP_POS_DATA *src_p);` with `sl_id = MP_SL_ID1` (or `MP_SL_ID2`), from the IP-clock task.
 
 - It adds an offset to the **taught path of the move instruction that is running** (`MOVL`, etc.). The offsets **accumulate**
-  during the move. It does nothing while the JOB isn't executing a move.
+  during the move. It does nothing while the JOB isn't executing a move (on a `WAIT` the data is simply not used).
+- **The shift outlives the move.** The controller keeps the accumulated shift for the rest of the SKILLSND session and
+  adds it to the following moves (observed on a YRC1000micro). An app that resets its own accumulator at each new
+  target while the JOB moves again drifts further every time. Track the total you have sent since the session started.
+- **A return value of 0 is not proof that the step was applied.** Without a SKILLSND session the call returns
+  `E_MP_INACT_SKILLCMD (-14)`, but inside a session a step sent while no move runs is not used, and nothing tells the
+  app. Don't count such steps as applied.
 - It uses the sensor ("SKILL") channel. The JOB starts the mode with `SKILLSND "..."`, and the app's receive task gets the
-  command through `mpReceiveSkillCommand(MP_SL_ID1, &msg)` and releases the JOB with `mpEndSkillCommandProcess`. Only one app can own
-  a robot's sensor channel. If another app (or a controller setting) holds it, `SKILLSND` raises **alarm 4475** and your
-  receive call returns an error.
+  command through `mpReceiveSkillCommand(MP_SL_ID1, &msg)` and releases the JOB with `mpEndSkillCommandProcess`. If the
+  controller has not assigned the robot to the MotoPlus sensor API, `SKILLSND` raises **alarm 4475** and your receive call
+  returns −1. That is a controller setting, not a code bug: see inform-jobs.md ("SKILLSND prerequisites").
+- **Force-quit:** when the JOB is stopped and then the cursor is moved, the robot is jogged, a JOB is selected or the step
+  is changed, the app receives `MP_SKILL_END` at the next start. Stop correcting; the interrupted move cannot resume
+  corrected. The JOB has to send the start command again.
 - Related calls: `mpMeiPutSpdOverride` (speed ratio 0–150 % in units of 0.01 %), `mpMeiPutForcePathEnd` (prefer an `UNTIL` clause in the JOB).
 - Sample: SDK `SensorCtrl` (C + JOBs). That sample uses the robot frame (`MP_CORR_RF_DTYPE`); switch to BF/UF to match your data,
   and replace its bare global command variable with a proper hand-off.
+
+## Refused steps: undo them, but keep the speed
+
+A refused call means the robot did not move, so subtract that cycle's step from the accumulator. But don't zero the
+"last step" (the speed state) right away. A JOB that loops over several `WAIT`s refuses a few cycles at every
+instruction change; restarting from standstill through the acceleration limit each time makes the robot visibly stop and
+start (seen on a testbed: about 0.3 s per gap).
+
+```c
+rc = mpExRcsIncrementMove(&inc);
+if (rc != 0) {
+    rejUs += cycleUs;
+    for (ax = 0; ax < 6; ax++) {
+        acc[ax] -= step[ax];                          /* not applied            */
+        if (rejUs > 100000UL) last[ax] = 0;           /* really standing: reset */
+    }
+} else {
+    rejUs = 0;
+}
+```
+Up to about 100 ms the speed is kept and the missed distance is caught up within the speed limit. A longer refusal
+(a `MOVL`, a HOLD) means the robot really stands, so restart from zero. The template `mpMain.c` implements this.
+
+## Absolute moves, accumulated correction, and using both APIs
+
+- **An absolute move discards increment moves.** After `mpExRcsIncrementMove` has shifted the robot, a `MOVL P…` goes to
+  the taught or stored point, not to "point + shift". The app's accumulator must restart with it (re-anchor), or the JOB
+  must not make absolute moves during a session. Symptom of getting this wrong: the robot jumps back at each new target.
+- **Path correction shifts persist** (above). Symptom of ignoring it: the offset grows at each new target.
+- **Both in one session** (increment move while the JOB waits, path correction while it moves) is possible in
+  principle: offer the step to `mpExRcsIncrementMove`, and when it is refused because a move runs, send the same step
+  with `mpMeiPutCorrPath`. Keep two totals (path steps accepted since the session started, and the overall accumulator),
+  set the accumulator to the path total when a move starts, and offer path correction only when a move is likely running
+  (not in the short gap between two `WAIT`s, where it would be counted but never applied). Treat this as experimental:
+  it was designed from bench observations and is not proven on a robot. A JOB pause during a move can make the app
+  count path steps the controller never applied.
+- Choose with this in mind: following a part with the robot otherwise still needs only increment moves. Making the
+  JOB's own moves end on a moving part (approach, lift) needs path correction, or offsets inside the app
+  (tracking.md).
 
 ## Buffered targets
 
@@ -112,7 +170,9 @@ else:                    step = clamp(error * gain_pct / 100, ±max_step)
 step = clamp(step, last_step ± max_accel) /* no jump from standstill */
 acc += step
 ```
-Improvements for moving targets (conveyor, tracking):
+Send only the axes you mean to move (axis bitmask): correcting rotations from noisy data turns the tool for no reason.
+
+Improvements for moving targets (conveyor, tracking; the full playbook is in tracking.md):
 - **Feed-forward** the target's own per-cycle velocity (`target - prev_target`), so there is no steady lag at constant speed.
 - **Braking limit:** cap the speed so it can still stop within the remaining error: `v(v+a)/2a ≤ |e|`. This prevents overshoot.
 - **Envelope:** if `|acc|` or `|target|` goes past `MAX_CORR`, stop and raise a fault (never just clamp quietly).

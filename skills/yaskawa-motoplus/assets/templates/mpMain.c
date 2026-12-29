@@ -19,7 +19,8 @@
  *                                         strings, no semaphores, no float.
  *
  * Interface (D variables, base APP_D_BASE = 1)   0 = documented default
- *   D001 CMD        start/stop when CMD_SRC = 0 (JOB writes 1 / 0)
+ *   D001 CMD        start/stop when CMD_SRC = 0 (JOB writes 1 / 0). Edge
+ *                   triggered: a 1 left over from before power-up is ignored
  *   D002 CMD_SRC    0 = D001 (default), 1 = SKILLSND        [read at boot]
  *   D003 GAIN       percent, default 100
  *   D004 MAX_SPEED  linear speed limit [mm/s], default 10
@@ -32,10 +33,16 @@
  * Telemetry (D050..)
  *   D050 heartbeat  D051 state (0 idle, 1 running, 2 fault)  D052 fault
  *   D053 cycle [us] D054 cycles counted in 1 s  D055..D060 applied X..Rz
+ *   D061 SKILLSND receive: 0 OK, <0 refused by the controller, 1 listening
+ *        (nothing received yet), 99 not listening (CMD_SRC was 0 at boot)
+ *   D062 SKILLSND commands received since power-up
+ *   D063 build number (APP_BUILD): which .out is on the controller
  * Alarm: APP_ALARM (8000) with sub-code = fault number (see AppFault).
  *
  * JOB (increment move needs a running WAIT):
  *   SET D010 20000 / SET D001 1 / WAIT IN#(1)=ON T=10.00 / SET D001 0
+ * SKILLSND needs the robot assigned to the MotoPlus sensor API by controller
+ * parameters (alarm 4475 otherwise): see references/inform-jobs.md.
  *
  * C89 for the controller's GCC 4.3: declarations at block top, no //.
  *****************************************************************************/
@@ -47,6 +54,7 @@
 /* ------------------------------------------------------------------------- */
 #define APP_NAME        "MyMotoPlusApp"
 #define APP_VERSION     "1.00"
+#define APP_BUILD       100L        /* telemetry: bump at every Real build   */
 #define APP_D_BASE      1           /* first parameter D variable            */
 #define APP_T_BASE      50          /* first telemetry D variable            */
 #define APP_ALARM       8000        /* user alarm code (8000..8999)          */
@@ -57,6 +65,9 @@
 #define APP_TELEM_MS    50
 #define APP_WDOG_MS     200
 #define APP_DEFAULT_CYCLE_US 4000L  /* until measured                        */
+#define APP_REJECT_KEEP_US 100000UL /* keep the speed over a refusal this
+                                       short (gap between two WAITs)         */
+#define APP_TELEM_BATCH 12          /* variables per mpPutVarData call       */
 
 /* Set to 1 to use path correction (JOB runs MOVL after SKILLSND) instead of
  * the increment move (JOB waits on WAIT).                                    */
@@ -66,7 +77,7 @@ enum { P_CMD = 0, P_CMD_SRC, P_GAIN, P_MAX_SPEED, P_MAX_ACC, P_DEADZONE,
        P_ENVELOPE, P_AXIS_MASK, P_MAX_ROT, P_TARGET, P_COUNT = P_TARGET + 6 };
 
 enum { T_HEARTBEAT = 0, T_STATE, T_FAULT, T_CYCLE_US, T_CYCLE_CNT,
-       T_APPLIED, T_COUNT = T_APPLIED + 6 };
+       T_APPLIED, T_SKL_RC = T_APPLIED + 6, T_SKL_CNT, T_BUILD, T_COUNT };
 
 typedef enum {
     FAULT_NONE     = 0,
@@ -102,8 +113,10 @@ static volatile unsigned long g_cycleCount = 0;
 static volatile int    g_wdReady   = 0;
 static volatile int    g_skillOn   = -1;   /* -1 none, 0 off, 1 on request   */
 static volatile long   g_cmdSrc    = 0;
+static volatile long   g_sklRc     = 99;   /* see T_SKL_RC in the header     */
+static volatile long   g_sklCnt    = 0;
 static MP_WDG_HANDLE   g_wd;
-static long            g_cycleUs   = APP_DEFAULT_CYCLE_US;
+static volatile long   g_cycleUs   = APP_DEFAULT_CYCLE_US;
 static long            g_cyclesPerSec = 0;
 
 int nTaskSup, nTaskSkill, nTaskCorr;
@@ -211,6 +224,13 @@ void SupervisorTask(void)
 
     g_cmdSrc = readD(APP_D_BASE + P_CMD_SRC);   /* read at boot only        */
 
+    /* The start command is an edge. Take the value found at boot as the
+     * baseline, so a 1 left over from before the power cycle starts nothing
+     * until the JOB writes 0 and then 1 again.                             */
+    if (g_cmdSrc != 1) {
+        prevCmd = (readD(APP_D_BASE + P_CMD) != 0);
+    }
+
     FOREVER {
         mpTaskDelay((int)pollTicks);
         heartbeat++;
@@ -284,8 +304,16 @@ void SkillTask(void)
     }
 
     FOREVER {
+        if (g_sklRc == 99) {
+            g_sklRc = 1;                /* listening, nothing received yet  */
+        }
         rc = mpReceiveSkillCommand(APP_SL_ID, &msg);   /* blocks           */
+        g_sklRc = rc;
         if (rc != OK) {
+            /* Refused at once (typically -1 right at start-up): the
+             * controller has not assigned this robot to the MotoPlus sensor
+             * API, and SKILLSND raises alarm 4475. That is a controller
+             * parameter, not a code problem. Report once, retry slowly.   */
             if (!reported) {
                 reported = 1;
                 raiseFault(FAULT_SKILL_RX, "APP: SKILL RECEIVE ERROR");
@@ -293,6 +321,13 @@ void SkillTask(void)
             mpTaskDelay(10);
             continue;
         }
+        if (reported) {                 /* the refusal was temporary        */
+            reported = 0;
+            if (g_fault == FAULT_SKILL_RX) {
+                g_fault = FAULT_NONE;
+            }
+        }
+        g_sklCnt++;
         if (msg.main_comm == MP_SKILL_COMM) {
             if (msg.sub_comm == MP_SKILL_SEND) {
                 if (strncmp(msg.cmd, "APP_ON", 6) == 0) {
@@ -319,6 +354,7 @@ void CorrectorTask(void)
     static MP_EXPOS_DATA out;
 #endif
     static long acc[APP_NAXES], last[APP_NAXES];
+    static unsigned long rejUs = 0;     /* time steps have been refused     */
     long step[APP_NAXES];
     AppHot h;
     int ax, rc, active;
@@ -369,6 +405,7 @@ void CorrectorTask(void)
             for (ax = 0; ax < APP_NAXES; ax++) {
                 last[ax] = 0;
             }
+            rejUs = 0;
             continue;                   /* emit nothing when idle           */
         }
 
@@ -380,10 +417,26 @@ void CorrectorTask(void)
 #else
         rc = mpExRcsIncrementMove(&out);
 #endif
+        /* A refused step (e.g. the JOB is between two WAITs) did not move
+         * the robot: undo it, so the accumulator equals what the robot did.
+         * But keep the speed over a short refusal: the JOB passes a few
+         * SET / CALL / JUMP lines in some ms, and restarting from zero through
+         * the acceleration limit each time shows as stop-and-go motion. The
+         * missed distance is caught up within the speed limit. A longer
+         * refusal means the robot really stands: restart from zero.        */
+        if (rc != 0) {
+            if (rejUs <= APP_REJECT_KEEP_US) {
+                rejUs += (unsigned long)g_cycleUs;
+            }
+        } else {
+            rejUs = 0;
+        }
         for (ax = 0; ax < APP_NAXES; ax++) {
-            if (rc != 0) {              /* not applied (e.g. not on WAIT):  */
-                acc[ax] -= step[ax];    /* keep the accumulator truthful    */
-                step[ax] = 0;
+            if (rc != 0) {
+                acc[ax] -= step[ax];
+                if (rejUs > APP_REJECT_KEEP_US) {
+                    step[ax] = 0;
+                }
             }
             last[ax]       = step[ax];
             g_applied[ax]  = acc[ax];
@@ -429,7 +482,7 @@ static long readD(int index)
 static void writeTelemetry(int state, long heartbeat)
 {
     MP_VAR_DATA tv[T_COUNT];
-    int i;
+    int i, n;
 
     for (i = 0; i < T_COUNT; i++) {
         tv[i].usType  = MP_RESTYPE_VAR_D;
@@ -443,7 +496,16 @@ static void writeTelemetry(int state, long heartbeat)
     for (i = 0; i < APP_NAXES; i++) {
         tv[T_APPLIED + i].ulValue = g_applied[i];
     }
-    mpPutVarData(tv, T_COUNT);          /* failures are not fatal           */
+    tv[T_SKL_RC].ulValue  = g_sklRc;
+    tv[T_SKL_CNT].ulValue = g_sklCnt;
+    tv[T_BUILD].ulValue   = APP_BUILD;
+    for (i = 0; i < T_COUNT; i += APP_TELEM_BATCH) {    /* small batches    */
+        n = T_COUNT - i;
+        if (n > APP_TELEM_BATCH) {
+            n = APP_TELEM_BATCH;
+        }
+        mpPutVarData(&tv[i], n);        /* failures are not fatal           */
+    }
 }
 
 static void publishHot(const AppHot *h)

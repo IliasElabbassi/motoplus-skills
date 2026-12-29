@@ -16,25 +16,29 @@ inside a Motoman robot controller (YRC1000, YRC1000micro, DX200, DX100, FS100).
 
 | Area | Content |
 |---|---|
-| Mental model | `mpUsrRoot`, VxWorks tasks, the interpolation clock, shared priority slots, units |
+| Mental model | `mpUsrRoot`, VxWorks tasks, the interpolation clock, shared priority slots, units, and the JOB states in which the controller accepts an app's motion |
 | Architecture | Supervisor / command receiver / corrector task split, hand-off patterns, which APIs each priority may call |
-| Motion | `mpExRcsIncrementMove`, `mpMeiPutCorrPath`, `mpMot*`, `mpMOVL`: when to use each, structs, frames, a bounded control law with acceleration and braking limits |
-| INFORM JOBs | JBI file anatomy, D-var and SKILLSND start/stop patterns, rules that avoid load errors |
-| Data I/O | D/P variables, M registers, the I/O address map, sockets, sequence counters, telemetry |
+| Motion | `mpExRcsIncrementMove`, `mpMeiPutCorrPath`, `mpMot*`, `mpMOVL`: when to use each, structs, frames, a bounded control law with acceleration and braking limits, refused steps, absolute moves vs. accumulated correction |
+| Tracking | Following a moving part from slow, delayed measurements: prediction, latency, fold-in vs. re-anchor, following between measurements, tuning order |
+| INFORM JOBs | JBI file anatomy, D-var, SKILLSND and mailbox start/stop patterns, SKILLSND prerequisites, sub tasks and control groups, rules that avoid load errors |
+| Data I/O | D/P variables, M registers, the I/O address map, sockets, sequence counters, vendor interface modules, telemetry, a PC monitor over the Ethernet server |
 | Build and deploy | SDK 2.0 vs IDE, hardware key, Sim vs Real configs, command-line builds, symbol checks, loading on the controller |
 | Safety | User watchdog, fault and alarm policy, a safeguards checklist, the bring-up test plan |
-| Troubleshooting | Alarms 1020 / 4479 / 4475 / 3190 and "the robot does not move / moves wrong" diagnostics |
+| Troubleshooting | Alarms 1020 / 4479 / 4475 / 4474 / 4524 / 3190 and "the robot does not move / moves wrong" diagnostics |
 | Porting | Differences between YRC1000(micro) and DX200 |
 
 Bundled resources:
 
-- `assets/templates/mpMain.c`: a complete 3-task skeleton (watchdog, measured cycle time, D-var or SKILLSND start/stop,
-  bounded increment-move or path-correction corrector, alarms, telemetry). It compiles cleanly with MotoPlus SDK 2.0
+- `assets/templates/mpMain.c`: a complete 3-task skeleton (watchdog, measured cycle time, edge-triggered D-var or
+  SKILLSND start/stop, bounded increment-move or path-correction corrector that keeps its speed over short refusals,
+  alarms, telemetry with SKILLSND diagnostics and a build number). It compiles cleanly with MotoPlus SDK 2.0
   (Sim build and the Real GCC with `-Wall -Wextra`).
 - `assets/templates/mp_control.h` + `test/mp_control_test.c`: dependency-free integer control math with host tests (39 checks).
-- `assets/jobs/*.JBI`: matching INFORM JOBs for the increment-move and path-correction modes.
+- `assets/jobs/*.JBI`: matching INFORM JOBs for the increment-move and path-correction modes, and a no-motion
+  SKILLSND check.
 - `scripts/check_out_symbols.py`: finds unresolved symbols in a `.out` that will make the controller refuse to load it.
-- `scripts/lint_jbi.py`: catches JBI mistakes (CRLF, NPOS, reused `Cnnnnn`) before you load the file.
+- `scripts/lint_jbi.py`: catches JBI mistakes (NPOS, reused or unused `Cnnnnn`, SKILLSND tags, control-group
+  violations across JOBs, line endings) before you load the files.
 
 ## Install
 
@@ -100,6 +104,21 @@ evals/evals.json                     prompts for checking the skill's behaviour
 The skill follows the [Agent Skills specification](https://agentskills.io/specification): the `name` matches the folder,
 the description says what the skill does and when to use it, the body stays under 500 lines, and the reference files sit
 one level deep from `SKILL.md`.
+
+## Changes
+
+**1.1.0** adds what a vision-guided conveyor-tracking project on a YRC1000micro taught, next to a vision vendor's own
+MotoPlus module:
+
+- `SKILLSND` and alarm 4475: the controller must assign the robot to the MotoPlus sensor API (undocumented robot
+  parameters on that controller), the `SLn` tag rules, and a no-motion test JOB with receive diagnostics.
+- Where increment moves are accepted (also a `WAIT` inside a called JOB), what refuses them, and how to keep the robot
+  moving through short refusals.
+- Absolute moves discard increment moves; path-correction shifts persist for the session.
+- Sub tasks and control groups: alarms 4474 and 4524, and why robot work stays in the master JOB.
+- A new reference, `references/tracking.md`: prediction from delayed measurements, fold-in vs. re-anchor, tuning order.
+- JBI rule: declare only the positions the JOB uses. The linter now checks it, plus SKILLSND tags and control groups.
+- Template: edge-triggered start, keep-speed over refusals, SKILLSND diagnostics and a build number in telemetry.
 
 ## Contributing
 

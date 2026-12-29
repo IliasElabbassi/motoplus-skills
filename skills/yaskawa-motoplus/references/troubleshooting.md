@@ -13,12 +13,17 @@
 |---|---|---|
 | **1020 [1]** | Application load error: more than one app | Another `.out` is loaded and the firmware allows only one → delete it, or confirm with Yaskawa that multiple apps are supported |
 | **1020 [4]** | App too large | > 2 MB of code + static data → shrink the static buffers |
-| **1020 [5]** (with 4207 / 1050 after it) | Unresolved symbol at load | The `.out` calls a function the controller doesn't export (64-bit division helpers, an API missing on this firmware) → `check_out_symbols.py`, remove it |
+| **1020 [5]** (with 4207 / 1050 after it) | Unresolved symbol at load | The `.out` calls a function the controller doesn't export (64-bit division helpers, an API missing on this firmware) → `check_out_symbols.py`, remove it. The trio 1020 + 4207 + 1050 at power-up right after a new build means "your `.out` did not load": reload the last good one |
 | **4479** | MotoPlus MM task watchdog | A high-priority task hogged the CPU → move the work to NORMAL, check for loops without `mpClkAnnounce` / `mpTaskDelay` |
-| **4475** | Robot not defined as using the MotoPlus sensor API (on `SKILLSND`) | No task receives on that SL_ID, the receive task wasn't created (slot taken), or the sensor channel is assigned to another app → check `mpCreateTask` and the receive return codes, use D-var start/stop + increment move, or ask Yaskawa for the parameter that assigns the channel |
-| **3190 [4]** | Error in job data record (on JOB load) | The same `Cnnnnn` is used by two motion steps, or NPOS doesn't match → `lint_jbi.py` |
-| **8000–8999** | Your own user alarms | Look up the subcode in your fault table |
+| **4475** "CANNOT EXECUTE JOB (NO ROBOT)" at `SKILLSND` | The robot is not defined as using the MotoPlus sensor API, or the JOB has no robot | In this order: (1) controller parameters that assign the robot to the sensor API (one YRC1000micro: `S3D257 = 16`, `S3D346 = 16`; undocumented, confirm with Yaskawa); (2) an `SL5`/`SL6` tag in a robot JOB → remove the tag; (3) the JOB has no control group → run it as the robot's master JOB; (4) nobody listens: receive task not created (slot taken) → check `mpCreateTask`. Workaround meanwhile: D-var start/stop + increment move. See inform-jobs.md |
+| **4524** "CANNOT EXECUTE INST (CONCUR JOB)" | `SKILLSND` executed in a concurrent JOB | Run it in the robot's master JOB |
+| **4474** "wrong control group axis" at `CALL` / `JUMP` / `PSTART` | A JOB without a control group calls or starts a JOB that has one (e.g. a vendor JOB with `GROUP1 RB1`) | Do the robot work and those calls in the master JOB; keep sub tasks to variables and I/O (inform-jobs.md) |
+| **3190 [4]** | Error in job data record (on JOB load) | The same `Cnnnnn` is used by two motion steps, NPOS doesn't match, or the header declares positions the JOB never uses (then reported at the `END` line) → `lint_jbi.py` |
+| **8000–8999** | Your own user alarms | Look up the subcode in your fault table. The pendant's detail page can show "file not found (alarm8000.csv)": that appears to be only the missing help-text file, not a second fault |
 | `$B051 ≠ 0` | App not loaded | See 1020 and the option setting `MotoPlus FUNC. = USED` |
+
+When a controller alarm survives two code fixes, stop changing code and read the alarm's own text on the pendant: 4475's
+detail page names both causes (control group, sensor-API assignment). Controller configuration is a legitimate suspect.
 
 ## The app doesn't load or start
 
@@ -33,11 +38,13 @@
 
 | Symptom | Check |
 |---|---|
-| Increment move returns −1 | The JOB isn't on a `WAIT` (it is already past it, or the timeout expired) |
+| Increment move returns −1 | The robot's JOB isn't on a `WAIT` (it is already past it, the timeout expired, or the `WAIT` is in a group-less sub task) |
 | Increment move returns −2 | The JOB isn't running (PLAY start) |
-| Path correction has no effect | No move instruction is running, SKILLSND never reached the app, wrong SL_ID, or the axis mask is 0 |
-| Nothing at all | Is the app's "tracking on" flag set? Is the data fresh? Is the step clamped to 0? Is the fault flag set? Look at the telemetry |
+| Path correction has no effect | No move instruction is running, SKILLSND never reached the app (−14 = no session), wrong SL_ID, or the axis mask is 0 |
+| Nothing at all | Is the app's "tracking on" flag set? Is the data fresh? Is the step clamped to 0? Is the fault flag set? Is the `WAIT`'s input already ON (the window closes at once)? Look at the telemetry |
 | SKILLSND hangs the JOB | The receive task doesn't call `mpEndSkillCommandProcess`, or it is blocked |
+| SKILLSND passes, the app never sees it | An `SL1` tag (not a MotoPlus area: no alarm, no delivery), or the app wasn't listening (command source read at boot: power-cycle after changing it) |
+| Starts moving at power-up | A start flag left at 1 before the power cycle was taken as a rising edge → baseline the first read |
 
 ## The robot moves wrong (speed, direction, offset)
 
@@ -47,7 +54,19 @@
 - **Offset that depends on position:** calibration error (hand-eye or user frame), not the app.
 - **Offset that grows with target speed:** latency is not compensated → measure the delay from capture to data and predict ahead.
   Don't tune a latency parameter to hide a static offset: fix the static offset first.
+- **Offset that grows with time at constant speed:** the speed value is wrong (measure the conveyor).
 - **Jerky start or overshoot:** add an acceleration limit, a braking limit and feed-forward (see motion-control.md).
+- **Stops and starts while following:** each short refusal between two `WAIT`s resets the speed to zero → keep the speed
+  over refusals shorter than ~100 ms (motion-control.md, "Refused steps").
+- **Jumps back at every new measurement:** the JOB makes an absolute move (`MOVL P…`) while the app still counts the
+  correction applied before it → one approach move only, or re-anchor at each one (tracking.md).
+- **Offset grows at every new measurement, with path correction:** the controller keeps the path shift into the next
+  move and the app restarted from zero → carry the total path correction across targets.
+- **The tool rotates for no reason:** rotations are corrected from noisy orientation data → mask them out.
+- **Stops after a fixed time of following:** the total-correction envelope is reached (`envelope ÷ speed` seconds). That is
+  the session limit working: end the session and return before it.
+- **Alarms alternate after a stop:** two limits trip in turn (data too old, envelope) → raise only the first fault of a
+  session, and size the envelope above `speed × horizon` so the meaningful one comes first.
 - **The accumulator drifts from reality:** rejected API calls weren't subtracted from the accumulator.
 
 ## Build and link errors

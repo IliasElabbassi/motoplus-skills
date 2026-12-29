@@ -41,6 +41,13 @@ holds the TIME_CRITICAL or IP_CLK slot, your `mpCreateTask` returns −1. Defens
 - Check every `mpCreateTask` return value and raise a user alarm on failure.
 - Write a "heartbeat" telemetry value (e.g. a D var) so you can tell from the pendant that the app is running.
 
+**Two apps do coexist in practice.** On a YRC1000micro, a vision vendor's interface module and a tracking app ran side
+by side (both listed under `{MotoPlus APL.} → {FILE LIST}`, `$B051 = 0`), although the manuals say one application. What
+broke was the shared slot: the vendor module held TIME_CRITICAL, so the second app's SKILLSND receiver, created at that
+priority, silently did not exist. A second app should budget for **IP_CLK 1 + NORMAL 2** and nothing else. Yaskawa's
+statement that app and task limits can be raised by parameter was not backed by a parameter number: test on the target
+early (load both, check `$B051`, check that every task started).
+
 **Starving the system:** if any high-priority task doesn't yield for a long time (≈3 s), the controller raises **alarm 4479**
 (MotoPlus MM task watchdog), turns servo power off and sets system output `#50901`. Shorter overruns make the pendant sluggish.
 
@@ -96,6 +103,8 @@ The template `mpMain.c` implements this.
 | Config shared by NORMAL tasks | Binary semaphore used as a mutex: `mpSemBCreate(SEM_Q_FIFO, SEM_FULL)`, `mpSemTake(sem, WAIT_FOREVER)` / `mpSemGive` |
 | Events from NORMAL to NORMAL | `mpMsgQCreate` / `mpMsgQSend` / `mpMsgQReceive` |
 | Slow request from a fast task | The fast task sets a request flag and the NORMAL task does the work (e.g. a parameter reload) |
+| "Reset your state" from NORMAL to the cycle task | A `volatile` request code the cycle task consumes and clears. Publish the new snapshot **first**, then set the request, so the cycle task never resets against old data |
+| A limit detected in the cycle task | The cycle task only sets flags (`g_envHit`, `g_stop`); the NORMAL task raises the alarm |
 
 Never let the cycle task wait on anything. If the data isn't ready, use the last good value or ramp down.
 

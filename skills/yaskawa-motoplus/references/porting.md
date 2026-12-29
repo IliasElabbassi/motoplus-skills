@@ -14,6 +14,8 @@ own config and hardware key.
 | `mpApplicationInfoNotify` | yes | yes | Guard for DX100 / FS100 and Sim |
 | Interpolation cycle | a setting (2 ms measured on a micro, 4 ms in the manual examples) | a setting | **Measure at runtime**, never assume |
 | Exported API set | depends on the firmware | depends on the firmware | Symbol-check every target, and keep to a proven set |
+| SKILLSND / sensor-API assignment | needed robot parameters on one micro (`S3D257`, `S3D346` = 16; undocumented) | unknown | Ask Yaskawa for the equivalent before commissioning; run the no-motion SKILLSND test first. Keep a D-var start + increment-move fallback |
+| Second MotoPlus app (vendor module) | coexisted on a micro | check the vendor's supported firmware list | Test early: both load, all tasks start |
 | IDE / hardware key | SDK 2.0 or IDE 2.x | older IDE (no keyless Sim build) | A separate key per family. Watch for Sentinel driver version conflicts |
 
 ## Portable coding rules

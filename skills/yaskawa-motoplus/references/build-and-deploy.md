@@ -105,6 +105,17 @@ msbuild App.vcxproj /t:Rebuild /p:Configuration="B_Real_YRC1000micro"      /p:Pl
 3. **Reboot normally.** The app starts at every power-up.
 4. **Check:** `$B051 == 0` (load OK), no alarm 1020, your heartbeat or telemetry variable updates, and every task started.
 5. Changing the app means a maintenance-mode reload and a reboot. Parameters read only at boot need a power cycle.
+6. **Controller parameters are part of the deployment.** Some functions need a parameter set once per controller
+   (maintenance mode, management security level): `SKILLSND` needs the robot assigned to the MotoPlus sensor API
+   (inform-jobs.md), online download needs `S2C1113`. List them in the installation notes with the original values, change
+   only those, and restore anything changed while investigating.
+7. A vendor's MotoPlus module already on the controller stays installed. Don't delete it to make room; check that both
+   load (`{FILE LIST}` shows both) and that your tasks all started.
+
+**Working around the hardware key.** Only the PC with the key can produce a `.out`, so source and controller drift
+apart. Keep the everyday loop keyless (Sim build + host tests + the GCC warning pass), batch the changes for each key
+session, give every Real build a build number that the app publishes in telemetry, and note in the docs which build
+introduced which feature. Keep the last `.out` that loaded as the baseline for `check_out_symbols.py`.
 
 ## Online download, copy protection, recovery
 

@@ -1,10 +1,10 @@
 ---
 name: yaskawa-motoplus
-description: Builds Yaskawa MotoPlus applications from scratch. These are C programs that run inside a Motoman robot controller (YRC1000, YRC1000micro, DX200, DX100, FS100). The skill covers the SDK and project setup, the mpUsrRoot entry point and task priorities, real-time motion through the interpolation clock (mpExRcsIncrementMove, mpMeiPutCorrPath, mpMot*), SKILLSND and INFORM JOB integration, variables, I/O, sockets, the user watchdog, simulation and real builds, deploying the .out file, alarms and porting between controllers. Use it when the user mentions MotoPlus, motoPlus.h, mpUsrRoot, mp* APIs, a .out for a Yaskawa or Motoman controller, INFORM/JBI jobs that talk to a MotoPlus app, or real-time robot control on a Yaskawa controller.
+description: Builds Yaskawa MotoPlus applications from scratch. These are C programs that run inside a Motoman robot controller (YRC1000, YRC1000micro, DX200, DX100, FS100). The skill covers the SDK and project setup, the mpUsrRoot entry point and task priorities, real-time motion through the interpolation clock (mpExRcsIncrementMove, mpMeiPutCorrPath, mpMot*), SKILLSND and INFORM JOB integration, vision and conveyor tracking, variables, I/O, sockets, the user watchdog, simulation and real builds, deploying the .out file, alarms (1020, 3190, 4474, 4475, 4479) and porting between controllers. Use it when the user mentions MotoPlus, motoPlus.h, mpUsrRoot, mp* APIs, a .out for a Yaskawa or Motoman controller, INFORM/JBI jobs that talk to a MotoPlus app, SKILLSND, or real-time robot control on a Yaskawa controller.
 license: MIT
 compatibility: The code targets Yaskawa MotoPlus SDK 2.0 (Visual Studio add-on) or the MotoPlus IDE on Windows. Real controller builds need Yaskawa's Sentinel hardware key. The bundled Python scripts need Python 3.8 or later and no third-party packages.
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
   domain: industrial-robotics
 ---
 
@@ -29,9 +29,16 @@ correctness and safety.
   If a slot is already taken, `mpCreateTask` returns −1. Always check the return value.
 - The three high priorities run above the pendant (man-machine) task. If they hog the CPU, the controller raises
   **alarm 4479 and turns servo power off**. Keep cycle tasks to a few microseconds and put the slow work in NORMAL tasks.
+- **The JOB decides when your motion counts.** While a JOB runs, the controller accepts an app's motion only in
+  specific JOB states: an increment move while the robot's JOB sits on a `WAIT`, a path correction while it executes a
+  move inside a SKILLSND session. Outside them the step is refused or ignored. So the JOB and the app are one design,
+  and most "the robot doesn't follow" problems are JOB-state problems, not control-law problems.
 - Units are integers everywhere: **µm (0.001 mm)** for linear values, **0.0001°** for angles, **pulses** for joints.
 - The controller does **not** check that your motion is safe. Clamping, envelopes, freshness checks and the stop
   behaviour are your job.
+- **Controller configuration is part of the system.** Some behaviour depends on parameters and options the MotoPlus
+  manuals don't describe (which robot may use SKILLSND, how many apps load, the cycle time). When an alarm survives two
+  code fixes, suspect the controller setup and ask Yaskawa for the parameter.
 
 ## Default architecture
 
@@ -69,6 +76,10 @@ Copy this checklist and track your progress:
 data arrives (I/O, M registers, D/P vars written by another device, a socket) and at what rate, the frame (base, robot or user)
 and units, the limits (maximum speed, per-cycle step, envelope), what to do when data goes stale, how the JOB starts and stops the
 app (SKILLSND or a D var or an input), and whether any **other MotoPlus app** is loaded (task slots, SKILLSND channel).
+Then ask the question that decides the JOB design: **what is the JOB doing during every moment the app must move the
+robot?** (Waiting? Moving? Calling a vendor's JOBs? Switching a gripper?) If the target moves (conveyor, tracking),
+also get its speed, the measurement delay, and whether the robot must keep following between measurements: read
+[references/tracking.md](references/tracking.md) before designing.
 
 **2. Toolchain.** See [references/build-and-deploy.md](references/build-and-deploy.md). Create the project from the
 SDK's *MotoPlusApp* template in Visual Studio. Don't write the `.vcxproj` by hand: `mpBuilder.exe` parses it.
@@ -89,24 +100,32 @@ The Sim configs need no hardware key and catch most compile errors.
 `python scripts/check_out_symbols.py <App>.out` before every deploy. If the controller doesn't export one of the
 symbols, the whole app fails to load (alarm 1020). Typical cause: `long long` division pulls in `__divdi3`.
 
-**7. JOB.** See [references/inform-jobs.md](references/inform-jobs.md) and [assets/jobs/](assets/jobs/). **Run**
-`python scripts/lint_jbi.py <JOB>.JBI` before you copy the file to the controller.
+**7. JOB.** See [references/inform-jobs.md](references/inform-jobs.md) and [assets/jobs/](assets/jobs/). Generate
+JOB files from a script when there is more than one. **Run** `python scripts/lint_jbi.py <JOB>.JBI ...` (all the JOBs
+that call each other, in one command) before you copy the files to the controller.
 
 **8. Deploy and test.** Follow the deploy steps in build-and-deploy.md. Bring-up order: app loads → tasks start →
-telemetry looks right with motion disabled → tiny step limit at low speed → raise the limits one at a time.
+telemetry looks right with motion disabled → (if SKILLSND is used) the no-motion `MP_SKILL_TEST` JOB shows the command
+arriving → input checked with the target stationary → tiny step limit at low speed → raise the limits one at a time.
+Time on the real controller is scarce: give each test JOB one question and name the telemetry value that answers it.
 
 ## Choosing the motion API
 
 | The JOB is… | Use | Applied only while… | Notes |
 |---|---|---|---|
-| sitting on a `WAIT`, and the app moves the robot from where it stands | `mpExRcsIncrementMove` (`MP_EXPOS_DATA`) | the JOB executes `WAIT` | **No SKILLSND needed.** Returns −1 when the JOB is not on a WAIT. Simplest and most robust default |
-| running taught `MOVL`s, and the app offsets the path (seam/conveyor tracking) | `mpMeiPutCorrPath(MP_SL_ID1, MP_POS_DATA*)` | a move instruction is executing | Needs the SKILLSND channel. The corrections **accumulate** |
+| sitting on a `WAIT`, and the app moves the robot from where it stands | `mpExRcsIncrementMove` (`MP_EXPOS_DATA`) | the robot's JOB executes a `WAIT` (also a `WAIT` inside a JOB it `CALL`ed) | **No SKILLSND needed.** Returns −1 otherwise, including the few ms between two `WAIT`s. A later absolute `MOVL` discards it. Simplest and most robust default |
+| running taught `MOVL`s, and the app offsets the path (seam/conveyor tracking) | `mpMeiPutCorrPath(MP_SL_ID1, MP_POS_DATA*)` | a move instruction is executing inside a SKILLSND session | Needs SKILLSND, which needs the controller to assign the robot to the sensor API (alarm 4475 otherwise). The corrections **accumulate and persist** into the following moves of the session |
 | not running (the app is the only motion source) | `mpMotStart` + `mpMotTargetSend` | PLAY mode, servo on, no JOB running | Buffered targets |
 | any, for a one-off "go there" from a NORMAL task | `mpMOVL` / `mpMOVJ` / `mpIMOV` | — | Blocking. Never call it from a cycle task |
 
 Per-cycle data is one-shot: call the API **every cycle** while you move, and **clamp every step**. Speed is
 step/cycle: at 4 ms, 40 µm/cycle = 10 mm/s, and at 2 ms it is 20 mm/s. Details, struct setup and the frames
 (`MP_INC_BF_DTYPE`, `MP_CORR_BF_DTYPE`, …) are in [references/motion-control.md](references/motion-control.md).
+
+Following a part with the robot otherwise still needs only increment moves, and SKILLSND is then just one of two ways
+to start and stop (the other is a D variable). Making the JOB's own moves land on a moving part needs path correction
+or offsets handled inside the app. Don't pick path correction "because it is tracking": pick it when the JOB must move
+while corrected.
 
 ## Hard rules (the ones that break real systems)
 
@@ -121,6 +140,18 @@ step/cycle: at 4 ms, 40 µm/cycle = 10 mm/s, and at 2 ms it is 20 mm/s. Details,
 8. Guard APIs that are Real-only or missing from the Sim library with `#if defined(_MOTOPLUS_APP_SIMULATE)`.
 9. Put configurable values in D variables or parameters so they can be tuned on site without recompiling. Document each one.
 10. Software limits **add to** the cell's safety-rated stops but never replace them. Test the stop path deliberately.
+11. When the motion API refuses a step, subtract it from your "applied" total, or the total drifts from what the robot
+    did. Keep the speed state over refusals shorter than ~100 ms, or a JOB that hops between `WAIT`s makes the robot
+    stop and start.
+12. Never let an absolute JOB move and an accumulated correction disagree: after `MOVL P…` the increment moves are gone
+    (restart the accumulator), while path-correction shifts stay (carry the total). Decide per session and document it.
+13. Start commands are edges: baseline the first read after boot so a flag left at 1 can't start motion at power-up.
+14. Correct only the axes the task needs. Rotations fed from noisy measurements turn the tool for no reason.
+15. Publish a build number, the SKILLSND receive status and per-axis target / applied / error in telemetry. The `.out`
+    on the controller is often older than the source, and the pendant is the only debugger on site.
+16. Don't modify or copy another vendor's JOBs or delete their `.out`. Coexist: call their JOBs as they are, stay off
+    the TIME_CRITICAL slot, and keep robot work in the JOB that owns the robot (a JOB without a control group cannot
+    call theirs: alarm 4474).
 
 ## Reference files (load as needed)
 
@@ -129,8 +160,9 @@ step/cycle: at 4 ms, 40 µm/cycle = 10 mm/s, and at 2 ms it is 20 mm/s. Details,
 | [references/realtime-and-tasks.md](references/realtime-and-tasks.md) | Designing tasks, priorities, which API each priority may call, hand-off, measuring the cycle |
 | [references/motion-control.md](references/motion-control.md) | Writing the corrector or the target stream, choosing frames and units, the control law, the stop ramp |
 | [references/api-cheatsheet.md](references/api-cheatsheet.md) | Exact signatures, structs, constants, variable types, I/O address map |
-| [references/inform-jobs.md](references/inform-jobs.md) | Writing or debugging the JBI JOB, SKILLSND, the JOB↔app handshake |
-| [references/communication.md](references/communication.md) | Reading data from vision/PLC: registers, I/O, D/P variables, sockets |
+| [references/inform-jobs.md](references/inform-jobs.md) | Writing or debugging the JBI JOB, the JOB↔app handshake, SKILLSND prerequisites (alarm 4475), sub tasks and control groups (4474, 4524) |
+| [references/tracking.md](references/tracking.md) | The target moves or the data is slow and delayed: conveyor or vision tracking, prediction, latency, following between measurements, tuning order |
+| [references/communication.md](references/communication.md) | Reading data from vision/PLC: registers, I/O, D/P variables, sockets, vendor interface modules, telemetry and a PC monitor |
 | [references/build-and-deploy.md](references/build-and-deploy.md) | Installing the SDK, build configs, hardware key, command-line builds, loading onto the controller, MotoSim |
 | [references/safety-and-robustness.md](references/safety-and-robustness.md) | The watchdog, fault handling, envelopes, stale data, the bring-up test plan |
 | [references/troubleshooting.md](references/troubleshooting.md) | An alarm code, an app that won't load, a SKILLSND error, link errors, the robot not moving |
@@ -141,8 +173,10 @@ step/cycle: at 4 ms, 40 µm/cycle = 10 mm/s, and at 2 ms it is 20 mm/s. Details,
 - `scripts/check_out_symbols.py <app.out> [--nm PATH] [--baseline OLD.out]`: lists the unresolved symbols of the `.out`,
   flags the ones known to fail (libgcc helpers, APIs that some controllers don't export), and with `--baseline` lists the symbols that
   the last build known to load didn't need. **Run** it before every deploy.
-- `scripts/lint_jbi.py <JOB.JBI>...`: checks a JOB file for CRLF line endings, an `NPOS` count that doesn't match the
-  positions, a `Cnnnnn` used by two motion steps (error 3190), unsafe comment characters, and lines that are too long. **Run** it before you load.
+- `scripts/lint_jbi.py <JOB.JBI>...`: checks JOB files for an `NPOS` count that doesn't match the positions, a `Cnnnnn`
+  used by two motion steps or declared but unused (error 3190), `SKILLSND` with a wrong tag or without a control group
+  (alarm 4475), a group-less JOB calling a JOB that has a group (alarm 4474, checked across the files you pass), line
+  endings and unsafe comments. **Run** it before you load.
 
 ## Authoritative sources
 
@@ -152,3 +186,9 @@ YRC1000: HW1483602 / HW1483598 / HW1483600; DX200: HW1481951 / HW1482095 / HW148
 (`HelloWorld`, `IncrementMove`, `SensorCtrl`, `UserVariableAccess`, `VariableIOCtrl`, `UserWatchDog`, `MultiTaskCtrl`,
 `Kinematics`) are the best starting points for each topic. If the user has the manuals or the SDK headers locally, grep
 them to confirm an exact signature before you rely on it.
+
+The manuals describe the API, not every controller. Facts in this skill marked "observed" come from one YRC1000micro
+testbed (a vision vendor's MotoPlus module installed beside the app, 2 ms cycle). They are reliable leads, not
+guarantees for another controller or firmware: say so when you rely on one, and plan a small test that confirms it. If
+an API name in a requirements document cannot be found in the headers, manuals or samples, it does not exist; say that
+early instead of designing around it.

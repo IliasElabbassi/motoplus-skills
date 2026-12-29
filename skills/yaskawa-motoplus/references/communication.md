@@ -38,7 +38,19 @@ static int readPVar(int no, long out[6], int *isPulse)
 }
 ```
 Check `dtype` (base/robot/user), `uf_no` and `tool_no` against what you expect. A pose stored with tool 0 is the flange,
-not your TCP. Some writers clear the variable to all zeros between results, so ignore all-zero poses.
+not your TCP. Some writers clear the variable to all zeros between results, so ignore all-zero poses. A pulse-type P
+variable where you expect Cartesian is a fault, not data.
+
+**Vendor interface modules.** A vision vendor's Yaskawa interface is typically its own MotoPlus `.out` (a TCP client to
+the vision PC) plus INFORM JOBs that drive it through a variable mailbox (`SET` arguments and a command code, set a
+busy flag, `WAIT` until the module clears it; inform-jobs.md pattern D). What that means for your app:
+- It is a second app on the controller: shared task slots (realtime-and-tasks.md), and it stays installed.
+- The pose lands in a P variable with **no timestamp and no sequence number**: detect new results by change, and treat
+  capture-to-variable latency as a parameter you measure (tracking.md).
+- The argument formats on the installed version can differ from the vendor's online docs: read the JOBs on the
+  controller (they are plain text) before you write the calling JOB.
+- Call the vendor's JOBs as they are. If you need an exact trigger time or a counter, the alternatives are to speak the
+  vendor's TCP protocol from your own app, or to ask for a sequence counter in a register.
 
 ## Fieldbus I/O and M registers
 
@@ -81,11 +93,30 @@ The SDK samples `Ethernet control/TCP` and `UDP` show server and client loops.
   Operators can watch them on the pendant and a PC can poll them over the controller's Ethernet server (HSE / the
   High-Speed Ethernet Server protocol on UDP 10040, where enabled).
 - Publish one **heartbeat** or "app alive" value. That is the first thing to check when nothing happens.
+- Publish a **build number**. Real builds need the hardware key, so the `.out` on the controller is often older than the
+  source; a telemetry value settles "which build is this?" and lets the docs say which build has which feature.
+- Publish, per axis, **target, applied and error**. With those three, most "moves wrong" questions are answered from the
+  pendant without a debugger.
 - Write a flag that a JOB waits on (e.g. "synchronised") immediately when it changes, not on the telemetry period.
+- Leave a few variables after your block **for the JOBs' own use** (loop flags, counters, handshakes between JOBs) and
+  document that the app ignores them.
+- **A PC monitor over HSE** is worth building for anything that moves: a pendant variable screen cannot be read while the
+  robot runs. It needs no change in the app and no task slot. The server has to be enabled on the controller. The
+  protocol is documented in Yaskawa's High-Speed Ethernet Server manual (UDP 10040, `YERC` header; D variable command
+  `0x7C`, P variable `0x7F`, plural D read `0x304` with up to 100 items per request; check these against the manual
+  for your controller, and fall back to single reads if the plural read is refused). Keep the monitor read-only, and
+  log to CSV on the PC: the app cannot write files in real time.
 
 ## Parameter blocks in D variables
 
 - Reserve a contiguous block (e.g. D001–D049), and make the base index a compile-time constant so a site can move it.
 - Read it at boot **and** at each start command. Treat 0 as "use the documented default" (so where 0 is meaningful, encode
   the value as 1-based).
-- Keep one authoritative table (number, name, unit, default, range) in the project docs and update it with every code change.
+- A parameter that can only be read at boot (it decides which task listens, for example) must be labelled so
+  everywhere it appears, with the power-cycle procedure.
+- Define speeds and accelerations in physical or fixed reference units (mm/s, or "per 4 ms") and convert them with the
+  measured cycle. Never let a per-cycle number mean different speeds on different controllers.
+- Have the JOB set **every** parameter it depends on at its top, even the defaults. Then the JOB file is the record of a
+  tested configuration, and a value left behind by another JOB cannot leak in.
+- Keep one authoritative table (number, name, unit, default, range, value tested on site) in the project docs and
+  update it with every code change. If a PC tool mirrors the variable map, update it in the same change.

@@ -88,11 +88,19 @@ void   mpEndSkillCommandProcess(int sl_id, SYS2MP_SENS_MSG *msg);/* releases the
 ```
 Errors (negative): `E_MP_INACT_SKILLCMD -14`, `E_MP_USING_CTRL_GRP -15`, `E_MP_ROB_USE_SL_ID -16`, among others.
 
+Which area a JOB's `SKILLSND` reaches is chosen by the controller, not by the app: R1 JOB → `MP_SL_ID1`, R2 JOB →
+`MP_SL_ID2`, coordinated JOB → the slave robot's area. Only a JOB that controls an external axis alone uses a tag
+(`SKILLSND SL5 "…"` → `MP_SL_ID1`, `SL6` → `MP_SL_ID2`). A receive that returns −1 right at start-up, together with
+alarm 4475 at `SKILLSND`, means the controller has not assigned the robot to the sensor API (inform-jobs.md).
+`MP_SKILL_END` arrives when a stopped JOB is restarted after a jog, a cursor move, a JOB selection or a step change.
+`mpMeiPutCorrPath` returns −14 when no SKILLSND session is open.
+
 ## Motion
 ```c
 int  mpExRcsIncrementMove(MP_EXPOS_DATA *src);             /* IP-clock; JOB on WAIT  */
-int  mpMeiPutCorrPath(int sl_id, MP_POS_DATA *src);        /* IP-clock; during a move */
-int  mpMeiIncrementMove(int sl_id, MP_POS_DATA *src);      /* older SKILLSND variant  */
+int  mpMeiPutCorrPath(int sl_id, MP_POS_DATA *src);        /* IP-clock; during a move,
+                                                              inside a SKILLSND session */
+int  mpMeiIncrementMove(int sl_id, MP_POS_DATA *src);      /* older: SKILLSND + WAIT  */
 int  mpMeiPutSpdOverride(int sl_id, CTRLG_T ctrl_grp,
                          long ratio[MP_GRP_NUM]);          /* 0..15000 = 0..150 %     */
 int  mpMotStart(int options); int mpMotStop(int options);
